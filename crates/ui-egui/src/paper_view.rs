@@ -7,9 +7,10 @@
 //! edited in place: clicking a page's top or bottom margin edits that section, and the edit is
 //! committed through `pageLayout.headerFooter` (one undo step) when the user clicks elsewhere.
 
+use crate::controls::EditorUi as _;
 use std::sync::Arc;
 
-use egui::{Align2, Color32, FontId, Key, Painter, Pos2, Rect, Stroke, StrokeKind, TextEdit, pos2, vec2};
+use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, TextEdit, pos2, vec2};
 use gridcraft_engine::cf::CfCache;
 use gridcraft_engine::cmd::print::{self, HfContext};
 use gridcraft_engine::model::{HfPage, Sheet, SheetViewMode, Workbook};
@@ -132,7 +133,7 @@ pub(crate) struct PagePaintInput<'a> {
     pub(crate) tokens: &'a Tokens,
 }
 
-pub(crate) fn paint_pages(input: PagePaintInput<'_>, cf: &mut CfCache) -> Vec<grid::PaneQuad> {
+pub(crate) fn paint_pages(input: PagePaintInput<'_>, cf: &mut CfCache, label_hit: &mut grid::LabelHit) -> Vec<grid::PaneQuad> {
     let PagePaintInput { app, painter: p, geo, workbook: wb, sheet_index: si, sheet: sh, selection: sel, outline, tokens: t } = input;
     let mut quads = Vec::new();
     let Some(pg) = geo.paper.clone() else { return quads };
@@ -172,8 +173,10 @@ pub(crate) fn paint_pages(input: PagePaintInput<'_>, cf: &mut CfCache) -> Vec<gr
             rows,
             cols,
             cf,
+            label_hit,
             tokens: t,
             active_row,
+            sparks: crate::sparkcache::Sparks::of(app, wb),
         });
         if !pg.is_data_page(i, j) {
             // "Click to add data" pages: faded until something is typed there.
@@ -390,6 +393,9 @@ pub fn begin(app: &mut SheetApp, sheet: usize, sh: &Sheet, page: (usize, usize),
     if app.grid.hf_edit.is_some() {
         commit(app);
     }
+    if app.editor.is_some() && app.function_arguments_open() {
+        return;
+    }
     // A cell being edited is entered first, as when clicking another cell.
     if app.editor.is_some() && !app.commit_edit(0, 0, false, false) {
         return;
@@ -468,7 +474,7 @@ pub fn go_to(app: &mut SheetApp, footer: bool) {
 /// Edits a header/footer section across left/center/right, cancels on Esc, switches sections and preserves focus/caret while the page scrolls.
 fn editor(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, pg: &PageGrid) {
     let Some(mut e) = app.grid.hf_edit.take() else { return };
-    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+    if crate::framework::consume_escape(ui.ctx()) {
         app.grid.hf_edit = Some(e);
         cancel(app);
         return;
@@ -816,14 +822,14 @@ fn ruler_margins(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, pg: &PageGrid
         let value = if metric { format!("{:.2} cm", inches * 2.54) } else { format!("{inches:.2} in") };
         let text = format!("{}: {value}", app.ui.language.tr(edge.label()));
         egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), egui::Id::unique("ruler_margin_tip"), egui::PopupAnchor::Pointer).show(|ui| {
-            ui.label(text);
+            ui.caption(text);
         });
     };
     let cursor = |ui: &egui::Ui, edge: Edge| {
         ui.ctx().set_cursor_icon(if edge.horizontal() { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical });
     };
     if let Some(d) = app.grid.ruler_drag.clone() {
-        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+        if crate::framework::consume_escape(ui.ctx()) {
             app.grid.ruler_drag = None;
             return;
         }
@@ -892,7 +898,7 @@ pub fn ribbon_tab(app: &mut SheetApp, ui: &mut egui::Ui) {
                 (format!("{file}, Page 1"), "&C&F, Page &P"),
             ];
             for (text, spec) in presets {
-                if ui.button(text).clicked() {
+                if ui.action(text).clicked() {
                     let sheet = app.grid.hf_edit.as_ref().map(|e| e.sheet).unwrap_or(0);
                     cancel(app);
                     app.run_or_alert("pageLayout.headerFooter", json!({"sheet": sheet, hf_key(kind, part): spec}));
@@ -929,19 +935,19 @@ pub fn ribbon_tab(app: &mut SheetApp, ui: &mut egui::Ui) {
         });
     ui.vertical(|ui| {
         let (mut f, mut o) = (first, odd_even);
-        if ui.checkbox(&mut f, tr(app, "Different First Page")).changed() {
+        if ui.check(&mut f, tr(app, "Different First Page")).changed() {
             set_option(app, "differentFirst", f);
         }
-        if ui.checkbox(&mut o, tr(app, "Different Odd & Even Pages")).changed() {
+        if ui.check(&mut o, tr(app, "Different Odd & Even Pages")).changed() {
             set_option(app, "differentOddEven", o);
         }
     });
     ui.vertical(|ui| {
         let (mut sd, mut am) = (scale_doc, align);
-        if ui.checkbox(&mut sd, tr(app, "Scale with Document")).changed() {
+        if ui.check(&mut sd, tr(app, "Scale with Document")).changed() {
             set_option(app, "scaleWithDoc", sd);
         }
-        if ui.checkbox(&mut am, tr(app, "Align with Page Margins")).changed() {
+        if ui.check(&mut am, tr(app, "Align with Page Margins")).changed() {
             set_option(app, "alignWithMargins", am);
         }
     });

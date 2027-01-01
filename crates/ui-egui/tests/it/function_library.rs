@@ -136,6 +136,10 @@ fn autosum_runs_sum_and_its_arrow_opens_the_shared_menu() {
     }
     h.run_steps(2);
     click(&mut h, "AutoSum");
+    // One cell: the proposed formula waits in the editor for Enter, as in Excel (#1834).
+    assert_eq!(editor_text(&h).as_deref(), Some("=SUM(A1:A3)"));
+    h.key_press(Key::Enter);
+    h.run_steps(2);
     assert_eq!(input(&h, "A4"), "=SUM(A1:A3)");
     h.state_mut().session.execute("selection.set", json!({"cell": "B4"})).unwrap();
     click(&mut h, "AutoSum options");
@@ -143,6 +147,9 @@ fn autosum_runs_sum_and_its_arrow_opens_the_shared_menu() {
         h.get_by_label(item);
     }
     click(&mut h, "Count Numbers");
+    assert_eq!(editor_text(&h).as_deref(), Some("=COUNT(B1:B3)"));
+    h.key_press(Key::Enter);
+    h.run_steps(2);
     assert_eq!(input(&h, "B4"), "=COUNT(B1:B3)");
     click(&mut h, "AutoSum options");
     click(&mut h, "More Functions…");
@@ -206,6 +213,7 @@ fn row(name: &str, category: &str) -> String {
 fn insert_function_has_its_title_and_a_working_category_list() {
     let mut h = formulas_tab(1440.0);
     h.state_mut().run("cell.set", json!({"cell": "A1", "input": "=NPV(0.1,1,2)"})).unwrap();
+    h.state_mut().run("selection.set", json!({"cell": "B1"})).unwrap();
     h.run_steps(2);
     click(&mut h, "Insert Function");
     let d = h.state().dialog.as_ref().expect("Insert Function opens");
@@ -231,11 +239,13 @@ fn insert_function_has_its_title_and_a_working_category_list() {
     h.run_steps(2);
     assert_eq!(h.state().dialog.as_ref().unwrap().values.get("category"), Some(&json!("All")));
     assert!(h.query_by_label(&row("XLOOKUP", "Lookup & Reference")).is_some());
-    // OK starts the formula. The function counts as recently used once the formula is entered,
-    // not before (the edit may still be cancelled, or there may be no cell to edit).
+    // OK starts the formula and goes on to Function Arguments. The function counts as recently
+    // used once the formula is entered, not before (the edit may still be cancelled, or there may
+    // be no cell to edit).
     pick(&mut h, &row("XLOOKUP", "Lookup & Reference"));
     click(&mut h, "   OK   ");
-    assert_eq!(editor_text(&h).as_deref(), Some("=XLOOKUP("));
+    assert_eq!(h.state().dialog.as_ref().map(|d| d.name().to_string()).as_deref(), Some("functionArguments"));
+    assert_eq!(editor_text(&h).as_deref(), Some("=XLOOKUP()"));
     assert_ne!(h.state().session.prefs.recent_functions[0], "XLOOKUP");
 }
 
@@ -295,7 +305,7 @@ fn enter_on_the_category_list_does_not_confirm_insert_function() {
     h.input_mut().events.extend([key_event(Key::Enter, true), key_event(Key::Enter, false)]);
     h.run_steps(3);
     assert!(!open(&h), "Enter in the search box confirms");
-    assert!(editor_text(&h).is_some_and(|t| t.starts_with('=') && t.ends_with('(')), "{:?}", editor_text(&h));
+    assert!(editor_text(&h).is_some_and(|t| t.starts_with('=') && t.ends_with("()")), "{:?}", editor_text(&h));
 }
 
 /// The text shapes the last frame painted, with their left edge and width.
@@ -329,4 +339,41 @@ fn insert_function_keeps_the_category_column_clear_of_long_names() {
     for (name, x, w) in names {
         assert!(x + w < column, "{name} ends at {} and the category column starts at {column}", x + w);
     }
+}
+
+#[test]
+fn insert_function_category_picker_chooses_a_category_with_arrows_and_enter() {
+    use egui::accesskit::Role;
+    let mut h = formulas_tab(1440.0);
+    click(&mut h, "Insert Function");
+    h.run_steps(3);
+    assert_eq!(h.state().dialog.as_ref().and_then(|d| d.values.get("category")), Some(&json!("Most Recently Used")));
+
+    h.input_mut().events.extend([key_event(Key::Tab, true), key_event(Key::Tab, false)]);
+    h.run_steps(5);
+    assert!(h.get_by_role(Role::ComboBox).is_focused(), "Tab focuses the category Picker");
+
+    // Open with Enter, move down to "All" and then "Financial", and pick with Enter.
+    for key in [Key::Enter, Key::ArrowDown, Key::ArrowDown, Key::Enter] {
+        h.input_mut().events.extend([key_event(key, true), key_event(key, false)]);
+        h.run_steps(3);
+    }
+    let d = h.state().dialog.as_ref().expect("Enter on a category row keeps Insert Function open");
+    assert_eq!(d.name, "insertFunction");
+    assert_eq!(d.values.get("category"), Some(&json!("Financial")));
+    assert!(h.get_by_role(Role::ComboBox).is_focused(), "focus returns to the category Picker");
+}
+
+#[test]
+fn title_bar_more_commands_menu_runs_a_focused_item_on_enter() {
+    let mut h = formulas_tab(1440.0);
+    let before = h.state().session.documents().len();
+    h.get_by_label("More commands").click();
+    h.run_steps(3);
+    h.get_by_label("New Workbook").focus();
+    h.run_steps(2);
+    h.input_mut().events.extend([key_event(Key::Enter, true), key_event(Key::Enter, false)]);
+    h.run_steps(3);
+    assert_eq!(h.state().session.documents().len(), before + 1, "Enter runs the focused More commands item");
+    assert!(h.query_by_label("New Workbook").is_none(), "Enter closes the popup menu");
 }

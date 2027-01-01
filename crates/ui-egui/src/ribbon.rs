@@ -1,5 +1,6 @@
 //! Title bar (Quick Access Toolbar), ribbon tabs and ribbon groups, and keyboard shortcuts.
 
+use crate::controls::EditorUi as _;
 use egui::{Align2, Color32, Key, Modifiers, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use gridcraft_engine::model::{HAlign, Style, VAlign};
 use serde_json::json;
@@ -37,6 +38,7 @@ use home::home;
 use insert::{draw, insert};
 use page_layout::page_layout;
 use review::review;
+pub(crate) use shortcuts::quick_analysis;
 pub use shortcuts::shortcut;
 pub use title_bar::{MAC_CONTENT_LEFT, MAC_TITLE_BAR, TITLE_LEFT_PAD, title_bar, window_frame};
 use title_bar::{TITLE_BAR_H, TITLE_CONTROL_H};
@@ -265,12 +267,14 @@ fn file_menu(app: &mut SheetApp, ui: &mut Ui) {
 /// System / Light / Dark, as in the View tab's Display theme box (`view.theme`).
 fn theme_choices(app: &mut SheetApp, ui: &mut Ui) {
     let lang = app.ui.language;
-    let mode = app.ui.theme_mode();
-    for (value, label) in [("system", "System"), ("light", "Light"), ("dark", "Dark")] {
-        if ui.radio(mode == value, lang.tr(label)).clicked() {
-            act(app, "view.theme", json!({"mode": value}));
-            ui.close();
-        }
+    let mut mode = app.ui.theme_mode();
+    if ui.options_activated(
+        lang.tr("Display theme"),
+        &mut mode,
+        [("system", lang.tr("System")), ("light", lang.tr("Light")), ("dark", lang.tr("Dark"))],
+    ) {
+        act(app, "view.theme", json!({"mode": mode}));
+        ui.close();
     }
 }
 

@@ -2,11 +2,15 @@
 //! Cell values, formulas, defined names, and merged cells are imported; formatting, charts,
 //! images, macros and other workbook features are not imported.
 
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use gridcraft_core::{CellError, CellRef, DateSystem, RangeRef, Value};
-use gridcraft_model::{Cell, DefinedName, Formula, Sheet, StyleId, Visibility, Workbook};
+use gridcraft_model::{Cell, DefinedName, Formula, Preserved, PreservedPart, PreservedRel, PreservedXml, Sheet, StyleId, Visibility, Workbook};
 
+use crate::write::{NS_MAIN, NS_REL, XML_DECL};
+use crate::xml::{esc, esc_attr};
 use crate::{IoError, ReadReport};
 
 fn map_error(err: craft_xlsx::Error) -> IoError {
@@ -87,6 +91,8 @@ fn map_formula(f: &craft_xlsx::CellFormula, at: craft_xlsx::CellRef, report: &mu
 }
 
 fn import_defined_names(book: &craft_xlsx::Workbook, file_to_model: &[Option<usize>], wb: &mut Workbook) {
+    // One guard for the batch: its drop parses the definitions once.
+    let mut names = wb.names_mut();
     for d in &book.defined_names {
         let scope = match d.local_sheet_id {
             Some(i) => match file_to_model.get(i as usize).copied().flatten() {
@@ -99,7 +105,7 @@ fn import_defined_names(book: &craft_xlsx::Workbook, file_to_model: &[Option<usi
         if lname == "_xlnm._filterdatabase" || lname.starts_with("_xlchart.") || lname == "_xlnm.print_area" || lname == "_xlnm.print_titles" {
             continue;
         }
-        wb.names.push(DefinedName {
+        names.push(DefinedName {
             name: d.name.clone(),
             scope,
             formula: crate::fmla::from_file(d.formula.trim()),
@@ -189,6 +195,14 @@ pub fn read_xlsb(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
         wb.sheets.push(Arc::new(sheet));
     }
     import_defined_names(&book, &file_to_model, &mut wb);
+    let external_links = package.external_links(&book).map_err(map_error)?;
+    let (preserved, ordinal_map) = preserve_external_links(&external_links, &mut report);
+    if let Some(preserved) = preserved {
+        wb.preserved = Some(Arc::new(preserved));
+    }
+    if let Some(remap) = ordinal_map {
+        remap_workbook_external_ordinals(&mut wb, &remap, &mut report);
+    }
     for warning in package.warnings() {
         report.warn(warning);
     }
@@ -201,4 +215,190 @@ pub fn read_xlsb(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
 
 pub(crate) fn is_xlsb(bytes: &[u8]) -> bool {
     craft_xlsx::is_xlsb(bytes)
+}
+
+fn preserve_external_links(
+    links: &[(String, Option<craft_xlsx::ExternalLink>)],
+    report: &mut ReadReport,
+) -> (Option<Preserved>, Option<Vec<Option<usize>>>) {
+    if links.is_empty() {
+        return (None, None);
+    }
+    const CT_EXT_LINK: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.externalLink+xml";
+    let mut p = Preserved::default();
+    let mut refs_xml = format!("<externalReferences xmlns:r=\"{NS_REL}\">");
+    let mut remap = vec![None; links.len() + 1];
+    let mut next_ordinal = 0usize;
+    let mut had_unpreserved = false;
+    for (i, (_, link)) in links.iter().enumerate() {
+        let Some(craft_xlsx::ExternalLink::Book(book)) = link else {
+            had_unpreserved = true;
+            continue;
+        };
+        if book.target.is_none() {
+            had_unpreserved = true;
+            continue;
+        }
+        next_ordinal += 1;
+        let old_ordinal = i + 1;
+        remap[old_ordinal] = Some(next_ordinal);
+        let rid = format!("rId{next_ordinal}");
+        let part_name = format!("xl/externalLinks/externalLink{next_ordinal}.xml");
+        let (xml, rels) = external_link_part_xml(book);
+        p.rels.push(PreservedRel { id: rid.clone(), rel_type: format!("{NS_REL}/externalLink"), target: part_name.clone(), external: false });
+        p.parts.push(PreservedPart { name: part_name, content_type: CT_EXT_LINK.into(), data: xml.into_bytes().into(), rels, ..Default::default() });
+        let _ = write!(refs_xml, "<externalReference r:id=\"{rid}\"/>");
+    }
+    if had_unpreserved {
+        report.warn("XLSB: unresolved or non-workbook external links kept their cached values; their targets could not be preserved");
+    }
+    let preserved = if next_ordinal == 0 {
+        None
+    } else {
+        refs_xml.push_str("</externalReferences>");
+        p.elements.push(PreservedXml { slot: "externalReferences".into(), xml: refs_xml });
+        Some(p)
+    };
+    (preserved, had_unpreserved.then_some(remap))
+}
+
+fn remap_workbook_external_ordinals(wb: &mut Workbook, remap: &[Option<usize>], report: &mut ReadReport) {
+    let mut dropped = false;
+    for sheet_arc in &mut wb.sheets {
+        let sheet = Arc::make_mut(sheet_arc);
+        let coords: Vec<CellRef> = sheet.cells.iter().filter(|(_, c)| c.formula.is_some()).map(|(pos, _)| pos).collect();
+        for pos in coords {
+            let Some(cell) = sheet.cells.get_mut(pos) else { continue };
+            let Some(fm) = &cell.formula else { continue };
+            match remap_external_formula(&fm.text, remap) {
+                Ok(Some(rewritten)) => {
+                    let mut updated = (**fm).clone();
+                    updated.text = rewritten;
+                    cell.formula = Some(Arc::new(updated));
+                }
+                Ok(None) => {}
+                Err(()) => {
+                    cell.formula = None;
+                    dropped = true;
+                }
+            }
+        }
+    }
+    // One guard for the batch: its drop parses the changed definitions once.
+    let mut names = wb.names_mut();
+    let mut kept_names = Vec::with_capacity(names.len());
+    for mut name in std::mem::take(&mut *names) {
+        match remap_external_formula(&name.formula, remap) {
+            Ok(Some(rewritten)) => {
+                name.formula = rewritten;
+                kept_names.push(name);
+            }
+            Ok(None) => kept_names.push(name),
+            Err(()) => dropped = true,
+        }
+    }
+    *names = kept_names;
+    drop(names);
+    if dropped {
+        report.warn("XLSB: formulas referencing unresolved external links were replaced with their cached values");
+    }
+}
+
+pub(crate) fn remap_external_formula(text: &str, remap: &[Option<usize>]) -> Result<Option<String>, ()> {
+    let mut out: Option<String> = None;
+    let mut copied = 0;
+    for (span, old) in gridcraft_formula::workbook_reference_ordinals(text) {
+        if old == 0 {
+            continue;
+        }
+        let Some(&Some(new_n)) = remap.get(old) else {
+            return Err(());
+        };
+        if new_n != old {
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+            buf.push_str(&text[copied..span.start]);
+            let _ = write!(buf, "[{new_n}]");
+            copied = span.end;
+        }
+    }
+    if let Some(mut buf) = out {
+        buf.push_str(&text[copied..]);
+        Ok(Some(buf))
+    } else {
+        Ok(None)
+    }
+}
+
+fn external_link_part_xml(book: &craft_xlsx::ExternalBook) -> (String, Vec<PreservedRel>) {
+    let mut xml = format!("{XML_DECL}<externalLink xmlns=\"{NS_MAIN}\" xmlns:r=\"{NS_REL}\">");
+    let mut rels = Vec::new();
+    xml.push_str("<externalBook");
+    if let Some(target) = &book.target {
+        xml.push_str(" r:id=\"rId1\"");
+        rels.push(PreservedRel { id: "rId1".into(), rel_type: format!("{NS_REL}/externalLinkPath"), target: target.clone(), external: true });
+    }
+    xml.push('>');
+    if !book.sheet_names.is_empty() {
+        xml.push_str("<sheetNames>");
+        for name in &book.sheet_names {
+            let _ = write!(xml, "<sheetName val=\"{}\"/>", esc_attr(name));
+        }
+        xml.push_str("</sheetNames>");
+    }
+    if !book.defined_names.is_empty() {
+        xml.push_str("<definedNames>");
+        for dn in &book.defined_names {
+            let _ = write!(xml, "<definedName name=\"{}\"", esc_attr(&dn.name));
+            if let Some(refers_to) = &dn.refers_to {
+                let _ = write!(xml, " refersTo=\"{}\"", esc_attr(refers_to));
+            }
+            if let Some(sheet_id) = dn.sheet_id {
+                let _ = write!(xml, " sheetId=\"{sheet_id}\"");
+            }
+            xml.push_str("/>");
+        }
+        xml.push_str("</definedNames>");
+    }
+    if !book.sheet_data.is_empty() {
+        xml.push_str("<sheetDataSet>");
+        for sd in &book.sheet_data {
+            let _ = write!(xml, "<sheetData sheetId=\"{}\"", sd.sheet_id);
+            if sd.refresh_error {
+                xml.push_str(" refreshError=\"1\"");
+            }
+            xml.push('>');
+            let mut rows: BTreeMap<u32, Vec<(craft_xlsx::CellRef, &craft_xlsx::Value)>> = BTreeMap::new();
+            for (pos, val) in &sd.cells {
+                rows.entry(pos.row).or_default().push((*pos, val));
+            }
+            for (r, cells) in rows {
+                let _ = write!(xml, "<row r=\"{}\">", r + 1);
+                for (pos, val) in cells {
+                    let r_attr = CellRef::new(pos.row, pos.col);
+                    match val {
+                        craft_xlsx::Value::Empty => {
+                            let _ = write!(xml, "<cell r=\"{r_attr}\"/>");
+                        }
+                        craft_xlsx::Value::Number(n) => {
+                            let _ = write!(xml, "<cell r=\"{r_attr}\"><v>{n}</v></cell>");
+                        }
+                        craft_xlsx::Value::Text(t) => {
+                            let _ = write!(xml, "<cell r=\"{r_attr}\" t=\"str\"><v>{}</v></cell>", esc(t));
+                        }
+                        craft_xlsx::Value::Bool(b) => {
+                            let _ = write!(xml, "<cell r=\"{r_attr}\" t=\"b\"><v>{}</v></cell>", if *b { "1" } else { "0" });
+                        }
+                        craft_xlsx::Value::Error(e) => {
+                            let _ = write!(xml, "<cell r=\"{r_attr}\" t=\"e\"><v>{}</v></cell>", esc(map_cell_error(*e).as_str()));
+                        }
+                    }
+                }
+                xml.push_str("</row>");
+            }
+            xml.push_str("</sheetData>");
+        }
+        xml.push_str("</sheetDataSet>");
+    }
+    xml.push_str("</externalBook></externalLink>");
+    (xml, rels)
 }

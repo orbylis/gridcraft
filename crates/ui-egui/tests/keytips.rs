@@ -523,14 +523,39 @@ fn pending_sequences_go_live_when_the_command_lands() {
 }
 
 #[test]
+fn font_name_box_left_aligns_short_and_long_names() -> Result<(), String> {
+    for name in ["Arial", "Calibri", "Times New Roman"] {
+        let mut session = blank();
+        session.execute("home.fontName", json!({"name": name})).map_err(|e| e.to_string())?;
+        let h = harness(session);
+        let font_box = h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Font");
+        assert_eq!(font_box.value().as_deref(), Some(name), "{name}: combo box value reports the active font");
+        let rect = font_box.rect();
+        assert!((rect.width() - 150.0).abs() < 0.1 && (rect.height() - 24.0).abs() < 0.1, "{name}: {rect:?}");
+        let text_x = h
+            .output()
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == name && rect.contains(text.pos) => Some(text.pos.x),
+                _ => None,
+            })
+            .ok_or("font name was not painted inside its button")?;
+        let inset = text_x - rect.left();
+        assert!((0.0..=10.0).contains(&inset), "{name}: expected a small left inset, got {inset}");
+    }
+    Ok(())
+}
+
+#[test]
 fn control_keytips_open_dropdowns_and_run_handlers() {
     // HFF routes to the font control: its dropdown opens (popup items queryable).
     let mut h = harness(blank());
     sequence(&mut h, &[Key::H, Key::F, Key::F], false);
     assert!(h.state().message.is_none() && h.state().toast.is_none(), "HFF must not raise an error box");
-    // "Calibri" appears twice: once on the combo button (the current font) and
-    // once inside the opened dropdown — a single node would mean it stayed closed.
-    assert!(h.query_all_by_label("Calibri").count() >= 2, "HFF must open the font dropdown");
+    // The combo button has fixed name "Font" with value "Calibri", so a "Calibri" label exists
+    // only once the dropdown has opened its font rows.
+    assert!(h.query_all_by_label("Calibri").count() >= 1, "HFF must open the font dropdown");
 
     // WVF toggles the formula bar: pure UI state, no engine command exists.
     let mut h = harness(blank());
@@ -559,8 +584,9 @@ fn editable_combos_filter_by_typing_and_move_by_arrows() {
     key(&mut h, Key::Enter);
     h.run_steps(3);
     assert!(h.state().message.is_none() && h.state().toast.is_none(), "applying must not raise an error");
-    // The popup closed and the combo button now shows the applied font.
-    assert_eq!(h.query_all_by_label("Arial").count(), 1, "Enter must apply Arial and close the popup");
+    // The popup closed and the combo box now reports the applied font as its value.
+    assert_eq!(h.query_all_by_label("Arial").count(), 0, "Enter must close the popup");
+    assert_eq!(h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Font").value().as_deref(), Some("Arial"), "Enter must apply Arial");
     assert_eq!(h.query_all_by_label("Georgia").count(), 0);
 
     // Arrows alone move through the full list: Calibri -> Cambria -> Candara -> Consolas.
@@ -573,7 +599,11 @@ fn editable_combos_filter_by_typing_and_move_by_arrows() {
     key(&mut h, Key::Enter);
     h.run_steps(3);
     assert!(h.state().message.is_none() && h.state().toast.is_none());
-    assert_eq!(h.query_all_by_label("Consolas").count(), 1, "Down x3 from Calibri must land on Consolas");
+    assert_eq!(
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Font").value().as_deref(),
+        Some("Consolas"),
+        "Down x3 from Calibri must land on Consolas"
+    );
 
     // Size combo: type a custom size not in the list, Enter applies it.
     let mut h = harness(blank());
@@ -609,7 +639,11 @@ fn editable_combos_filter_by_typing_and_move_by_arrows() {
     h.run_steps(3);
     key(&mut h, Key::Enter);
     h.run_steps(3);
-    assert_eq!(h.query_all_by_label("Candara").count(), 1, "filtered Enter must apply the filtered row");
+    assert_eq!(
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Font").value().as_deref(),
+        Some("Candara"),
+        "filtered Enter must apply the filtered row"
+    );
 }
 
 #[test]
@@ -802,4 +836,40 @@ fn borders_keytip_opens_the_borders_menu() {
     h.run_steps(2);
     assert_eq!(h.state().keytips.prefix(), Some("H"), "Esc backs out to the Home letters");
     assert!(!egui::Popup::is_any_open(&h.ctx), "and closes the menu");
+}
+
+#[test]
+fn get_data_key_tips_open_its_menu_and_arrows_move_through_it() {
+    let mut h = harness(blank());
+    let focused = |h: &Harness, label: &str| h.get_by_label(label).is_focused();
+    // A ribbon button has keyboard focus first, so egui would act on the arrow too.
+    h.state_mut().ui.ribbon_tab = "Data".into();
+    h.run_steps(2);
+    h.get_by_label("Filter").focus();
+    h.run_steps(2);
+    // Alt, A, P, N opens the menu; Down then moves keyboard focus onto its items, wrapping.
+    sequence(&mut h, &[Key::A, Key::P, Key::N], false);
+    assert_eq!(h.state().keytips.prefix(), Some("APN"));
+    key(&mut h, Key::ArrowDown);
+    assert_eq!(h.state().keytips.prefix(), None, "an arrow ends key tips");
+    assert!(focused(&h, "From Text/CSV…"));
+    key(&mut h, Key::ArrowDown);
+    assert!(focused(&h, "From Clipboard…"));
+    key(&mut h, Key::ArrowDown);
+    assert!(focused(&h, "From Text/CSV…"), "Down on the last item wraps to the first");
+    key(&mut h, Key::ArrowUp);
+    assert!(focused(&h, "From Clipboard…"), "Up on the first item wraps to the last");
+    // Enter runs the focused item and closes the menu, and doesn't also dismiss what the item
+    // shows: this harness has no system clipboard, which From Clipboard says.
+    key(&mut h, Key::Enter);
+    let message = format!("{:?}", h.state().message);
+    assert!(message.contains("can't read the clipboard"), "{message}");
+    assert!(h.query_by_label("From Clipboard…").is_none(), "the menu closed");
+
+    // C runs From Clipboard straight from the key tips.
+    h.state_mut().message = None;
+    h.run_steps(2);
+    sequence(&mut h, &[Key::A, Key::P, Key::N, Key::C], false);
+    let message = format!("{:?}", h.state().message);
+    assert!(message.contains("can't read the clipboard"), "{message}");
 }
